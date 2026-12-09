@@ -207,3 +207,129 @@ end
 // 极简断言风格
 assert(pkt.randomize()) else $fatal("Randomization failed!");
 ```
+
+---
+
+## 6. 动态控制约束与随机变量：`constraint_mode` / `rand_mode`（绿皮书 6.6 / 6.11）
+
+在实际测试中，经常需要临时关闭某条约束、把某个随机变量“锁死”成固定常量，或者仅检查手动赋值后的对象是否合法：
+
+```system-verilog
+// 1. constraint_mode(0/1)：动态开关约束块（绿皮书例 6.28）
+class Packet;
+    rand bit [7:0] length, payload[];
+    constraint c_short { length inside { [1:32] }; }
+    constraint c_long  { length inside { [200:250] }; }
+    constraint c_size  { payload.size() == length; }
+endclass
+
+initial begin
+    Packet p = new();
+
+    // 仅关闭 c_short，保留 c_long 和 c_size -> 产生长包
+    p.c_short.constraint_mode(0);
+    assert(p.randomize());
+
+    // 先一键关闭对象的所有约束，再单独打开 c_short 与 c_size -> 产生短包
+    p.constraint_mode(0);
+    p.c_short.constraint_mode(1);
+    p.c_size.constraint_mode(1);
+    assert(p.randomize());
+
+    // 2. rand_mode(0/1)：将随机变量转为非随机状态变量（绿皮书例 6.35）
+    p.length.rand_mode(0); // 禁止 length 参与随机化
+    p.length = 42;         // 固定包长为 42
+    p.c_short.constraint_mode(0);
+    assert(p.randomize()); // 仅随机化 payload，其长度自动满足 payload.size() == 42
+end
+```
+
+- **两个实用补充技巧（6.11.3 / 6.11.4）**：
+  - `p.randomize(null);`：把所有变量当作非随机状态变量，**不改任何值，仅检查当前值是否满足全部有效约束**；
+  - `r.randomize(med);`：仅随机化参数列表里指定的个别变量（甚至允许临时传入未加 `rand` 修饰的普通变量，例 6.36）。
+
+---
+
+## 7. 迭代与数组约束：`size()` / `sum()` / `foreach`（绿皮书 6.13）
+
+对动态数组和队列进行约束时，有三大核心写法和两个极易踩中的“溢出/性能”大坑：
+
+```system-verilog
+// 1. 约束动态数组大小（例 6.44）—— 务必设置上限，避免求解器生成海量元素拖垮仿真
+class DynSize;
+    rand logic [31:0] d[];
+    constraint c_size { d.size() inside { [1:10] }; }
+endclass
+
+// 2. 约束数组元素之和与逐元素范围（例 6.45 / 例 6.55）
+class GoodSum;
+    rand int unsigned len[]; // ⚠️ 务必用无符号且足够宽的类型，避开 byte 负数或高位溢出截断
+    constraint c_len {
+        len.size() inside { [1:8] };
+        foreach (len[i]) len[i] inside { [1:255] };
+        len.sum() < 1024;
+    }
+endclass
+
+// 3. 用 foreach 约束相邻元素递增（例 6.57）—— 注意边界 i > 0 防数组越界
+class Ascend;
+    rand int unsigned d[10];
+    constraint c_ascend {
+        foreach (d[i])
+            if (i > 0) d[i] > d[i-1];
+    }
+endclass
+```
+
+::: warning 数组约束两大经典坑（绿皮书 6.13.3 / 6.13.5）
+1. **`sum()` 位宽截断与有符号陷阱**：单 bit 数组 `bit strobe[10]` 直接求和默认只有 1-bit 精度，必须与足够位宽的常量比较（如 `strobe.sum() == 4'h4`，例 6.45）；若数组元素是 `byte`（有符号），`sum()` 可能凑出负数；若元素为 32 位且未限范围，两个大数相加会高位溢出变成小数！
+2. **避免嵌套 `foreach` 造唯一数组**：用两层 `foreach (ua[i]) foreach (ua[j]) if (i != j) ua[i] != ua[j]` 约束 64 个元素会产生约 4000 条独立约束，拖慢求解器（例 6.58）。现代 IEEE 1800-2012 起推荐使用原生 **`unique { ua };`** 约束（或在早期工具中借助 `randc` 辅助类填充）。
+:::
+
+---
+
+## 8. 系统随机函数与过程随机控制（绿皮书 6.10 / 6.14.2 / 6.15）
+
+当只是在 `initial` 或 `task` 里偶尔需要几个随机数或按权重挑一条执行分支，不必大费周章定义一个类：
+
+### 8.1 常用随机函数（6.10）
+| 函数 | 返回类型与分布 | 说明与示例 |
+| :--- | :--- | :--- |
+| **`$random()`** | 32 位**有符号**均匀分布 | 旧 Verilog 遗留，全局共享单一 PRNG，**新代码不推荐** |
+| **`$urandom()`** | 32 位**无符号**均匀分布 | SV 线程独立 PRNG，具备随机稳定性 |
+| **`$urandom_range(max, min)`** | 指定闭区间无符号均匀分布 | 参数顺序可互换：`$urandom_range(3, 10)` 与 `(10, 3)` 均返回 `3~10`；单参数 `(5)` 默认返回 `0~5`（例 6.32） |
+| **`std::randomize(x) with {...}`** | 作用域内带约束随机 | 无需建类，直接对普通局部变量施加复杂约束 |
+
+### 8.2 `randcase` 与 `randsequence`（6.14.2 / 6.15）
+- **`randcase`**：按左侧权重随机挑选一个分支执行，适合快速搭建多级随机决策树（例 6.65、6.67）：
+  ```system-verilog
+  int len;
+  randcase
+      1: len = $urandom_range(0, 2); // 10% 概率
+      8: len = $urandom_range(3, 5); // 80% 概率
+      1: len = $urandom_range(6, 7); // 10% 概率
+  endcase
+  ```
+- **`randsequence`**：类似 BNF 巴科斯范式语法，按权重和递归规则生成随机任务调用序列（例 6.64）：
+  ```system-verilog
+  randsequence (stream)
+      stream   : cfg_read := 1 | io_read := 2 | mem_read := 5;
+      cfg_read : { cfg_read_task(); } | { cfg_read_task(); } cfg_read;
+      io_read  : { io_read_task();  };
+      mem_read : { mem_read_task(); };
+  endsequence
+  ```
+- **局限提示**：`randcase` 和 `randsequence` 属于过程式代码，优点是方便单步调试，但缺点是**无法通过面向对象继承重载扩展**，且 `randcase` 不会自动留下状态变量给 Scoreboard 参考，因此大型平台的主干激励仍应优先使用类 + 约束。
+
+---
+
+## 9. 随机稳定性与层次化种子 (RNG)（绿皮书 6.16）
+
+芯片验证既要求激励足够随机，又要求**“只要给同一个种子（Seed），发现的 Bug 就必须能 100% 复现”**——哪怕为了调试给别的模块加了一点代码。
+
+- **旧 Verilog 的痛点（单 PRNG 共享）**：整个仿真只有 1 个全局伪随机数发生器（PRNG）。只要 `Gen1` 多取了一个随机数，`Gen2` 拿到的后续全部随机数都会整体错位，导致原有 Bug 无法复现！
+- **SystemVerilog 的解法（独立 PRNG + 层次化种子）**：
+  - SV 为**每一个对象和每一个线程分配独立的 PRNG 与种子**；
+  - 创建新对象或派生新线程时，其子 PRNG 的初始种子由父 PRNG 派生，因此顶层只需传入一个仿真总 Seed，就能裂变出互不干扰的多条独立随机流。
+- **调试复现的黄金习惯（例 6.69 / 6.70）**：
+  - 在 `build()` 或 `fork` 中新增调试对象/新发生器线程时，**一定要追加在原有对象和线程之后创建**（不要插队到前面），这样原有对象的层次化种子顺序保持不变，原有 Bug 激励就能稳定复现。

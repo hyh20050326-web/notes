@@ -99,7 +99,7 @@ covergroup cov_packet;
         // 4. 忽略仓 (ignore_bins)：在统计覆盖率时不计入分母
         ignore_bins len_ignored = { [1025 : $] };
 
-        // 5. 非法仓 (illegal_bins)：一旦采到该值，仿真器立即报错报错中断！
+        // 5. 非法仓 (illegal_bins)：一旦采到该值，仿真器立即报错中断！
         illegal_bins len_invalid = { 32'hFFFF_FFFF };
     }
 endgroup
@@ -149,24 +149,79 @@ endgroup
 
 ---
 
-## 5. 覆盖率配置选项 (Options)
+## 5. 通用覆盖组、配置选项与动态查询（绿皮书 9.8 / 9.9 / 9.11）
+
+### 5.1 带参数的通用覆盖组（绿皮书 9.8）
+当多个端口或通道的覆盖逻辑结构相同、仅采样信号或区间阈值不同时，可以给 `covergroup` 传入参数复用（例 9.38 / 例 9.39）：
 
 ```system-verilog
-covergroup cov_demo;
-    // 关键配置 1：开启按实例统计
-    // 默认情况下多个实例的覆盖率会被合并展示；
-    // 设置为 1 后，每个实例单独展示覆盖率曲线，便于排查某个特定通道漏测
-    option.per_instance = 1;
-
-    // 关键配置 2：每个仓至少被命中多少次才算 100% 覆盖（提高测试严谨度）
-    option.at_least = 5;
-
-    // 关键配置 3：本组追求的目标覆盖率百分比
-    option.goal = 100;
-
-    coverpoint tr.data;
+// 1. 按值传参：实例化时定制区间分界点（例 9.38）
+covergroup CoverPortVal(int mid);
+    coverpoint port {
+        bins lo = { [0 : mid-1] };
+        bins hi = { [mid : $] };
+    }
 endgroup
+// CoverPortVal cp = new(5); // lo = 0:4, hi = 5:7
+
+// 2. 按引用 ref 传参：让同一个覆盖组模板复用在不同信号上（例 9.39）
+bit [2:0] port_a, port_b;
+covergroup CoverPortRef(ref bit [2:0] port, input int mid);
+    coverpoint port {
+        bins lo = { [0 : mid-1] };
+        bins hi = { [mid : $] };
+    }
+endgroup
+
+initial begin
+    CoverPortRef cpa = new(port_a, 4); // 采样 port_a，lo=0:3, hi=4:7
+    CoverPortRef cpb = new(port_b, 2); // 采样 port_b，lo=0:1, hi=2:7
+end
 ```
+
+::: warning 参数方向“就近沿用”坑（绿皮书 9.8.2）
+与 `task/function` 一样，`covergroup` 参数方向默认沿用前一个参数的方向。上面 `CoverPortRef` 中 **`mid` 前的 `input` 绝不能省略**——如果漏写，`mid` 会沿用前面的 `ref`，导致实例化传常量 `4` 或 `2` 时编译报错！
+:::
+
+### 5.2 覆盖选项：`option`（实例级）vs `type_option`（类型级）（绿皮书 9.9）
+SV 覆盖选项分为两类：
+- **`option`（实例选项）**：仅作用于**当前特定的覆盖组实例**（或单个 `coverpoint`），类似类的普通成员变量；
+- **`type_option`（类型选项）**：作用于**该覆盖组类型的所有实例**，类似类中的 `static` 静态成员。
+
+```system-verilog
+covergroup CoverPort(int lo, int hi, string desc);
+    // 1. 类型级选项：所有 CoverPort 实例共享的全局注释/权重（例 9.41）
+    type_option.comment = "Section 3.2.14 Port numbers";
+
+    // 2. 实例级选项：按实例独立统计并附带专属注释（例 9.40 / 例 9.42）
+    // 注意：per_instance 只能写在 covergroup 级别，不能写在 coverpoint 或 cross 内
+    option.per_instance = 1;
+    option.comment      = desc;       // 也常用 $psprintf("%m") 自动记录层次路径
+
+    // 3. 覆盖阈值与目标（例 9.44）
+    option.at_least = 5;              // 每个仓至少命中 5 次才算覆盖
+    option.goal     = 100;            // 报告达标线（默认 100%，一般不建议调低）
+
+    // 4. 打印空仓（例 9.43）：默认报告常省略未命中的交叉空仓，调大此值便于定位死角
+    option.cross_num_print_missing = 1_000;
+
+    coverpoint port { bins range = { [lo : hi] }; }
+endgroup
+
+// CoverPort cp_lo = new(0, 3, "Low port numbers");
+// CoverPort cp_hi = new(4, 7, "High port numbers");
+```
+
+### 5.3 仿真过程中动态查询覆盖率（绿皮书 9.11）
+无需等到仿真跑完再看报表，SV 允许在运行期实时读取覆盖率（返回 `0.0 ~ 100.0` 的 `real` 百分比）：
+
+| 查询语法 | 统计粒度 | 说明 |
+| :--- | :--- | :--- |
+| **`$get_coverage()`** | 全局所有覆盖组 | 返回整个仿真中全部 `covergroup` 的综合覆盖率 |
+| **`CoverGroup::get_coverage()`**<br>或 **`cg_inst.get_coverage()`** | 单个覆盖组类型（合并全部实例） | 查询该类型所有实例合并后的覆盖率 |
+| **`cg_inst.get_inst_coverage()`** | 单个具体覆盖组实例 | 仅查询该实例的覆盖率（**必须先设 `option.per_instance = 1`**） |
+
+- **实战用途**：在长跑随机测试中每隔一定周期检查 `$get_coverage()` 或 `cg.get_inst_coverage()`——如果连续数百个事务覆盖率已经**停滞不涨**（或已提前达到 `100.0`），就主动提前终止仿真，改换新种子或新约束，大幅节省回归算力！
 
 ---
 

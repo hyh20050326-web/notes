@@ -96,10 +96,45 @@ end
 
 ---
 
-## 2. 线程控制：`disable fork` 与 `wait fork`
+## 2. 线程控制：`disable fork`、命名块精准终止与 `wait fork`（绿皮书 7.2）
 
+- **`wait fork;`**：阻塞当前线程，直到当前进程派生的**所有活跃子线程执行完毕**才继续。
 - **`disable fork;`**：终止当前进程所派生的**所有活跃子线程**（如上述超时看门狗处理）。
-- **`wait fork;`**：阻塞当前线程，直到当前进程派生的**所有后台后台子线程执行完毕**才继续。
+
+### 2.1 防止 `disable fork` 误杀无关线程（例 7.16–7.18）
+如果当前线程早先已经启动了其他后台线程（如线程 0），直接执行 `disable fork` 会把**所有子线程一锅端误杀**！绿皮书给出两种精准控制方案：
+
+```system-verilog
+// 方案 1：用额外的 fork...join 包裹，把 disable fork 关进“沙箱”（例 7.17）
+initial begin
+    check_trans(tr0);           // 线程 0：外层独立后台线程（需要保留）
+    fork
+        begin
+            check_trans(tr1);   // 线程 2
+            fork
+                check_trans(tr2); // 线程 4
+            join
+            #(TIME_OUT/2) disable fork; // ✅ 只杀本沙箱内派生的子线程，保住线程 0
+        end
+    join
+end
+
+// 方案 2：给目标块起标签名，用 disable <label> 精准点杀（例 7.16 / 例 7.18）
+initial begin
+    check_trans(tr0);           // 线程 0（不受影响）
+    fork
+        begin : threads_inner   // 命名块标签
+            check_trans(tr1);
+            check_trans(tr2);
+        end
+        #(TIME_OUT/2) disable threads_inner; // ✅ 精准终止 threads_inner 块
+    join
+end
+```
+
+::: warning 7.2.3 陷阱：严禁对被并发调用的 `task` 执行 `disable task_name;`（例 7.19）
+如果一个任务 `wait_for_time_out` 被多个线程同时并发调用，在其中一个线程内部执行 `disable wait_for_time_out;` 会把**所有正在运行的该任务实例全部强行终止**，而不仅仅是当前这一路调用！
+:::
 
 ---
 
@@ -211,4 +246,60 @@ endtask
 | `get(obj)` | **阻塞** | 取出对象并从信箱中移除；若信箱空则挂起等待 |
 | `try_get(obj)` | 非阻塞 | 尝试取出对象；成功返回 1，信箱空则返回 0 |
 | `peek(obj)` | **阻塞** | **仅拷贝查看**信箱头部数据，**不从信箱中移除** |
+| `try_peek(obj)` | 非阻塞 | 尝试查看头部数据而不移除；成功返回 1，空则返回 0 |
 | `num()` | 非阻塞 | 返回当前信箱内部累积的消息对象个数 |
+
+#### 有界 vs 无界信箱与三种经典线程同步握手（绿皮书 7.6.2 / 7.6.4–7.6.6）
+- **无界信箱 `new()` / `new(0)`**：默认容量为 `0` 表示容量无限大。生产者 `put()` 永远不会阻塞，容易瞬间塞满海量事务、大幅超前于消费者。
+- **定容信箱 `new(N)`**：指定大于 `0` 的容量（如 `new(1)`）后，信箱满时 `put()` 自动阻塞。但即使容量为 `1`，**仅用 `get()` 消费时，消费者刚取走包、尚未驱动完总线，生产者就已经塞进了下一个包**。
+
+为了让 Generator（生产方）和 Driver（消费方）严格保持步调一致，绿皮书给出了三种层层递进的同步握手模式：
+
+```system-verilog
+// 模式 1：定容信箱 new(1) + peek() 先处理后移出（例 7.41）
+// 消费者处理完事务后才调用 get() 腾出空位（生产者最多只超前 1 个事务）
+task consumer_peek();
+    Transaction tr;
+    forever begin
+        mbx.peek(tr);   // 仅窥视数据，不移出信箱（信箱仍满，阻住生产者）
+        vif.drive(tr);  // 耗时驱动总线
+        mbx.get(tr);    // 驱动完毕才真正移除，通知生产者放行下一包
+    end
+endtask
+
+// 模式 2：信箱 + 事件 event 严格步调一致（例 7.43 / 例 7.44）
+// 生产者放入后等待 handshake；消费者处理完触发 -> handshake
+task producer_evt();
+    for (int i = 1; i < 4; i++) begin
+        mbx.put(i);
+        @handshake;     // 若在零延时循环中用 wait(handshake.triggered) 会因同拍恒真死循环！
+    end
+endtask
+task consumer_evt();
+    int i;
+    repeat (3) begin
+        mbx.get(i);
+        process(i);
+        -> handshake;   // 处理完成，发回握手脉冲
+    end
+endtask
+
+// 模式 3：双信箱双向握手（请求信箱 mbx + 回执信箱 rtn，例 7.46）—— UVM 双向握手的雏形
+task producer_dual_mbx();
+    int rsp;
+    for (int i = 1; i < 4; i++) begin
+        mbx.put(i);     // 发出请求
+        rtn.get(rsp);   // 阻塞等待消费者发回完成回执/状态数据
+    end
+endtask
+task consumer_dual_mbx();
+    int req;
+    repeat (3) begin
+        mbx.get(req);
+        process(req);
+        rtn.put(-req);  // 发回校验回执，既同步进度又能带回响应数据
+    end
+endtask
+```
+
+- **非阻塞轮询场景（`try_get` / `try_put`）**：当某个线程不能被信箱卡死（例如还要兼顾采样其他接口或检查超时），可以用 `if (mbx.try_get(tr))` 试探性取包，取不到立即去干别的活。

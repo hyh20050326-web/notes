@@ -85,12 +85,12 @@ endtask
 
 在编写 Driver 或 Scoreboard 时，经常需要把动辄几千字节的数据包（Payload）传递给子程序。传递方式的选择直接决定了平台的**运行速度与内存吞吐量**。
 
-### 2.1 传统值传递 (`input` / `output` / `inout`) 的局限
+### 2.1 传统值传递 (`input` / `output` / `inout`) 的局限  （相当于复制）
 - **`input` (Copy-in)**：在子程序**被调用开始的瞬间**，将实参的值**完整拷贝**一份到形参局部变量中。子程序内部修改形参不会影响外部实参。
 - **`output` (Copy-out)**：在子程序**执行完毕即将退出的瞬间**，才将形参当前的值**反向拷贝**回外部实参。在子程序运行期间，外部实参值不会发生变化。
 - **性能痛点**：若传递的是一个包含 1500 字节的动态数组或复杂 Transaction，每一次值传递都会在内存中触发大规模数据深拷贝，严重拖慢仿真速度！
 
-### 2.2 引用传递 (`ref`)：零拷贝与实时联动
+### 2.2 引用传递 (`ref`)：零拷贝与实时联动  （相当于共享文档）
 SystemVerilog 引入了类似 C++ 引用的 **`ref` 关键字**：
 - 形参直接成为外部实参的**指针别名（Alias）**，**绝无任何内存拷贝开销**；
 - 子程序对形参的任何改动，**外部实参实时可见**；
@@ -239,7 +239,7 @@ task automatic search_item(ref int q[$], input int target);
         end
         if (q[i] == target) begin
             $display("Target found at index %0d", i);
-            return;   // 提前结束并退出整个 Task
+            return;   // 提前结束并退出整个 Task，区别于break只退出当前一层的循环
         end
     end
     $display("Target not found!");
